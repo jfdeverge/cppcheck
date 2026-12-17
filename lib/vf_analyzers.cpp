@@ -91,6 +91,101 @@ static bool stateCoversCondition(const Token* tok, const ProgramMemory& pm, int 
            stateCoversCondition(tok->astOperand2(), pm, depth - 1);
 }
 
+// An impossible bound of an unsigned type. Writing such a value wraps around the type, which moves the
+// bound to the other end of it, so the plain arithmetic on the bound's value would be wrong.
+static bool isUnsignedRangeValue(const ValueFlow::Value& value, const ValueType* vt)
+{
+    return value.isImpossible() && value.isIntValue() && value.bound != ValueFlow::Value::Bound::Point && vt &&
+           vt->isIntegral() && !vt->pointer && vt->sign == ValueType::Sign::UNSIGNED &&
+           vt->type != ValueType::Type::BOOL;
+}
+
+// The image of an unsigned range under a compound assignment or an increment/decrement. A wrapping
+// write moves the edge of a range to the other end of the type, so the result is only known when every
+// value of the range either wraps exactly once or does not wrap at all. Writes the resulting bound into
+// 'value' and returns whether the range could be transferred.
+static bool evalUnsignedCompoundRangeBound(ValueFlow::Value& value,
+                                           const std::string& op,
+                                           MathLib::bigint rhsInt,
+                                           const ValueType& vt,
+                                           const Settings& settings)
+{
+    if (!isUnsignedRangeValue(value, &vt))
+        return false;
+    const std::size_t bits = ValueFlow::getTypeBits(vt, settings);
+    // A value at or above 2^63 does not fit in the carrier of an int value.
+    if (bits == 0 || bits >= 64)
+        return false;
+    const MathLib::biguint typeMax = ValueFlow::getUnsignedMaximum(bits);
+    if (rhsInt < 0 || static_cast<MathLib::biguint>(rhsInt) > typeMax)
+        return false;
+    const auto operand = static_cast<MathLib::biguint>(rhsInt);
+    // Adding or subtracting zero leaves the range unchanged. A scaling or shifting write of zero
+    // collapses it onto a single value instead, which no bound can describe.
+    if (operand == 0)
+        return op == "+=" || op == "-=";
+    const MathLib::biguint modulus = typeMax + 1;
+
+    // An impossible upper bound at 'edge' excludes the values up to it, an impossible lower bound the
+    // values from it on. Both edges are converted to the first value the range can still hold.
+    const MathLib::bigint edge = value.intvalue;
+    if (op == "-=" && value.bound == ValueFlow::Value::Bound::Lower) {
+        if (edge < 1 || static_cast<MathLib::biguint>(edge) > typeMax)
+            return false;
+        const MathLib::biguint upper = static_cast<MathLib::biguint>(edge) - 1;
+        // Every value of [0, upper] is below the operand, so all of them wrap once.
+        if (upper >= operand)
+            return false;
+        value.bound = ValueFlow::Value::Bound::Upper;
+        value.intvalue = static_cast<MathLib::bigint>(modulus - operand - 1);
+        return true;
+    }
+    if (op == "-=" && value.bound == ValueFlow::Value::Bound::Upper) {
+        if (edge < 0 || static_cast<MathLib::biguint>(edge) >= typeMax)
+            return false;
+        const MathLib::biguint lower = static_cast<MathLib::biguint>(edge) + 1;
+        // A value below the operand wraps, so the range has to start at it or above it.
+        if (lower < operand)
+            return false;
+        if (lower > operand) {
+            value.bound = ValueFlow::Value::Bound::Upper;
+            value.intvalue = static_cast<MathLib::bigint>(lower - operand - 1);
+        } else {
+            value.bound = ValueFlow::Value::Bound::Lower;
+            value.intvalue = static_cast<MathLib::bigint>(modulus - operand);
+        }
+        return true;
+    }
+    if (op == "+=" && value.bound == ValueFlow::Value::Bound::Lower) {
+        if (edge < 1 || static_cast<MathLib::biguint>(edge) > typeMax)
+            return false;
+        const MathLib::biguint upper = static_cast<MathLib::biguint>(edge) - 1;
+        // A value in the top of the type wraps, so the range has to end at or below that point.
+        if (upper > typeMax - operand)
+            return false;
+        if (upper + operand < typeMax) {
+            value.bound = ValueFlow::Value::Bound::Lower;
+            value.intvalue = static_cast<MathLib::bigint>(upper + operand + 1);
+        } else {
+            value.bound = ValueFlow::Value::Bound::Upper;
+            value.intvalue = static_cast<MathLib::bigint>(operand - 1);
+        }
+        return true;
+    }
+    if (op == "+=" && value.bound == ValueFlow::Value::Bound::Upper) {
+        if (edge < 0 || static_cast<MathLib::biguint>(edge) >= typeMax)
+            return false;
+        const MathLib::biguint lower = static_cast<MathLib::biguint>(edge) + 1;
+        // The range wraps uniformly only when even its lowest value does.
+        if (lower <= typeMax - operand)
+            return false;
+        value.bound = ValueFlow::Value::Bound::Lower;
+        value.intvalue = static_cast<MathLib::bigint>(operand);
+        return true;
+    }
+    return false;
+}
+
 struct ValueFlowAnalyzer : Analyzer {
     RefThunk<const Settings> settings;
     ProgramMemoryState pms;
@@ -315,6 +410,40 @@ struct ValueFlowAnalyzer : Analyzer {
         // Only if its invertible
         if (value->isImpossible() && !Token::Match(parent, "+=|-=|*=|++|--"))
             return Action::None;
+        // Shifting an impossible range bound is unsound if the operation can wrap: unsigned types, and
+        // signed types narrower than int (promoted to int and converted back)
+        if (value->isImpossible() && value->bound != ValueFlow::Value::Bound::Point && tok->valueType() &&
+            tok->valueType()->isIntegral() && !tok->valueType()->pointer &&
+            (tok->valueType()->sign == ValueType::Sign::UNSIGNED || tok->valueType()->type == ValueType::Type::CHAR ||
+             tok->valueType()->type == ValueType::Type::SHORT)) {
+            // A write that wraps is still an exact image of the range when every value of it wraps the
+            // same way, so the wrapped bound is looked at instead of dropping the value.
+            if (!isUnsignedRangeValue(*value, tok->valueType()))
+                return Action::None;
+            ValueFlow::Value updated = *value;
+            if (parent && parent->isAssignmentOp() && astIsLHS(tok)) {
+                std::vector<MathLib::bigint> result = evaluateInt(parent->astOperand2());
+                if (result.empty() ||
+                    !evalUnsignedCompoundRangeBound(updated,
+                                                    getAssign(parent, d),
+                                                    result.front(),
+                                                    *tok->valueType(),
+                                                    getSettings()))
+                    return Action::None;
+            } else if (Token::Match(parent, "++|--")) {
+                // Reverse propagation applies the inverse write
+                const bool forward = d == Direction::Forward ? parent->str() == "++" : parent->str() != "++";
+                if (!evalUnsignedCompoundRangeBound(updated,
+                                                    forward ? "+=" : "-=",
+                                                    1,
+                                                    *tok->valueType(),
+                                                    getSettings()))
+                    return Action::None;
+            } else {
+                return Action::None;
+            }
+            return Action::Read | Action::Write | Action::Incremental;
+        }
         if (value->isLifetimeValue()) {
             if (value->lifetimeKind != ValueFlow::Value::LifetimeKind::Iterator)
                 return Action::None;
@@ -366,6 +495,18 @@ struct ValueFlowAnalyzer : Analyzer {
             const Token* rhs = tok->astParent()->astOperand2();
             std::vector<MathLib::bigint> result = evaluateInt(rhs);
             assert(!result.empty());
+            // An unsigned range bound wraps around the type instead of moving past its end
+            if (isUnsignedRangeValue(*value, tok->valueType()) &&
+                evalUnsignedCompoundRangeBound(*value,
+                                               getAssign(tok->astParent(), d),
+                                               result.front(),
+                                               *tok->valueType(),
+                                               getSettings())) {
+                std::string info("Compound assignment '" + tok->astParent()->str() + "', assigned value is " +
+                                 value->infoString());
+                value->errorPath.emplace_back(tok, std::move(info));
+                return;
+            }
             ValueFlow::Value rhsValue{result.front()};
             if (evalAssignment(*value, getAssign(tok->astParent(), d), rhsValue)) {
                 std::string info("Compound assignment '" + tok->astParent()->str() + "', assigned value is " +
@@ -383,6 +524,12 @@ struct ValueFlowAnalyzer : Analyzer {
             const std::string opName(inc ? "incremented" : "decremented");
             if (d == Direction::Reverse)
                 inc = !inc;
+            // An unsigned range bound wraps around the type instead of moving past its end
+            if (isUnsignedRangeValue(*value, tok->valueType()) &&
+                evalUnsignedCompoundRangeBound(*value, inc ? "+=" : "-=", 1, *tok->valueType(), getSettings())) {
+                value->errorPath.emplace_back(tok, tok->str() + " is " + opName + "', new value is " + value->infoString());
+                return;
+            }
             value->intvalue += (inc ? 1 : -1);
 
             /* Truncate value */
@@ -1019,6 +1166,15 @@ struct MultiValueFlowAnalyzer : ValueFlowAnalyzer {
         return vars;
     }
 
+    // Only the tracked argument that was modified is invalidated; the values of the other arguments still
+    // apply, so drop it and continue the traversal instead of giving up on all of them.
+    bool dropInvalid(const Token* tok) override {
+        if (tok->varId() == 0 || values.erase(tok->varId()) == 0)
+            return false;
+        vars.erase(tok->varId());
+        return !values.empty();
+    }
+
     const ValueFlow::Value* getValue(const Token* tok) const override {
         if (tok->varId() == 0)
             return nullptr;
@@ -1197,6 +1353,12 @@ struct SingleValueFlowAnalyzer : ValueFlowAnalyzer {
     }
 
     void addErrorPath(const Token* tok, const std::string& s) override {
+        // Only record assumptions about conditions the tracked value actually depends on. A
+        // condition that neither is the value's own condition nor mentions the value says nothing
+        // about it (e.g. an unrelated `if (length + 40 > 65535)`), and carrying its assumption into
+        // the value's error path would attribute a note to the wrong condition.
+        if (!value.isLifetimeValue() && value.condition && value.condition != tok && !conditionReferencesValue(tok))
+            return;
         auto& ep = value.errorPath;
         if (std::any_of(ep.begin(), ep.end(), [&](const ErrorPathItem& epi) {
             return epi.first == tok && epi.second == s;
